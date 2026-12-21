@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
   Param,
   Patch,
   Post,
@@ -10,16 +11,24 @@ import {
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { ReorderDto } from '../common/reorder.dto.js';
+import { DraftProjectDto } from './dto/draft-project.dto.js';
 import { CreateSectionDto, UpdateSectionDto } from './dto/section.dto.js';
 import {
   CreateSectionItemDto,
   UpdateSectionItemDto,
 } from './dto/section-item.dto.js';
+import { SitePreviewDto } from './dto/site-preview.dto.js';
+import { ProjectDraftService } from './project-draft.service.js';
+import { SitePreviewService } from './site-preview.service.js';
 import { SectionsService } from './sections.service.js';
 
 @Controller('sections')
 export class SectionsController {
-  constructor(private readonly sections: SectionsService) {}
+  constructor(
+    private readonly sections: SectionsService,
+    private readonly projectDrafts: ProjectDraftService,
+    private readonly sitePreviews: SitePreviewService,
+  ) {}
 
   @Get()
   findPublic() {
@@ -36,6 +45,21 @@ export class SectionsController {
   @Patch('reorder')
   reorder(@Body() dto: ReorderDto) {
     return this.sections.reorder(dto.ids);
+  }
+
+  /** Suggests a project's text; the admin reviews it and saves it as usual. */
+  @UseGuards(JwtAuthGuard)
+  @Post('items/draft')
+  @HttpCode(200)
+  draftProject(@Body() dto: DraftProjectDto) {
+    return this.projectDrafts.draft(dto);
+  }
+
+  /** Photographs a project's website; the picture shows once the project is saved with it. */
+  @UseGuards(JwtAuthGuard)
+  @Post('items/preview')
+  previewSite(@Body() dto: SitePreviewDto) {
+    return this.sitePreviews.capture(dto.url);
   }
 
   @UseGuards(JwtAuthGuard)

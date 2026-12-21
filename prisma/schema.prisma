@@ -104,3 +104,24 @@ model ContactMessage {
 
   @@index([createdAt])
 }
+
+/// A CV built in the admin. Private: never included in the public portfolio.
+model Cv {
+  id        String   @id @default(cuid())
+  name      String
+  content   Json
+  design    Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([updatedAt])
+}
+
+/// The owner's own CV layouts; the ready-made ones live in the frontend.
+model CvTemplate {
+  id        String   @id @default(cuid())
+  name      String
+  design    Json
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}

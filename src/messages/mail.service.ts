@@ -1,11 +1,32 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadGatewayException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import nodemailer, { type Transporter } from 'nodemailer';
 import { PrismaService } from '../prisma/prisma.service.js';
+import type { ContactMessage } from '../generated/prisma/client.js';
 import { CreateMessageDto } from './dto/create-message.dto.js';
 
 const escapeHtml = (s: string) =>
   s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
+
+export type CodePurpose = 'change' | 'login' | 'reset';
+
+const CODE_TEXT: Record<CodePurpose, { subject: string; intro: string; warning: string }> = {
+  change: {
+    subject: 'Your portfolio password code',
+    intro: 'Your code to change the admin password:',
+    warning: "If you didn't ask for it, someone may be using your admin panel: don't share the code.",
+  },
+  login: {
+    subject: 'Your portfolio login code',
+    intro: 'Your code to log in to the admin panel:',
+    warning: "If you didn't ask for it, ignore this email and don't share the code.",
+  },
+  reset: {
+    subject: 'Reset your portfolio password',
+    intro: 'Your code to set a new admin password:',
+    warning: "If you didn't ask for it, ignore this email and don't share the code. Your password stays the same.",
+  },
+};
 
 /**
  * Emails new contact messages to the site owner over SMTP.
@@ -65,5 +86,64 @@ export class MailService {
       this.logger.error(`Failed to email contact message: ${(err as Error).message}`);
       return false;
     }
+  }
+
+  /** Emails the owner's answer to whoever sent `msg`, quoting the original. Throws when it can't be sent. */
+  async replyToSender(msg: ContactMessage, body: string): Promise<void> {
+    if (!this.transporter) throw new ServiceUnavailableException('Email is not set up on the server');
+
+    const settings = await this.prisma.siteSettings.findUnique({ where: { id: 1 } });
+    const user = this.config.get<string>('SMTP_USER');
+    const sentOn = msg.createdAt.toLocaleDateString('en-US', { dateStyle: 'medium' });
+    const quoted = msg.message.replace(/^/gm, '> ');
+    try {
+      await this.transporter.sendMail({
+        from: this.config.get<string>('MAIL_FROM') ?? { name: settings?.ownerName || 'Portfolio', address: user! },
+        to: { name: msg.name, address: msg.email },
+        // Their answer should land in the owner's inbox, even if SMTP uses another account.
+        replyTo: this.config.get<string>('MAIL_TO') || settings?.email || user,
+        subject: `Re: ${msg.subject?.trim() || 'Your message'}`,
+        text: `${body}\n\nOn ${sentOn}, ${msg.name} wrote:\n${quoted}`,
+        html: `
+          <div style="font-family:system-ui,sans-serif;max-width:560px">
+            <div style="white-space:pre-wrap">${escapeHtml(body)}</div>
+            <p style="color:#888;font-size:12px;margin:24px 0 8px">On ${sentOn}, ${escapeHtml(msg.name)} wrote:</p>
+            <blockquote style="white-space:pre-wrap;margin:0;padding-left:12px;border-left:3px solid #ccc;color:#666">${escapeHtml(msg.message)}</blockquote>
+          </div>`,
+      });
+    } catch (err) {
+      this.logger.error(`Failed to send reply: ${(err as Error).message}`);
+      throw new BadGatewayException("The reply couldn't be sent. Check the email settings and try again.");
+    }
+  }
+
+  /**
+   * Emails a one-time code to `to`, which must be the admin's registered login email. Never
+   * the site's public email: that can be edited in the admin, so a stolen session could
+   * redirect the code.
+   * Returns the address, partly hidden. Throws when it can't be sent.
+   */
+  async sendCode(to: string, code: string, minutes: number, purpose: CodePurpose): Promise<string> {
+    if (!this.transporter) throw new ServiceUnavailableException('Email is not set up on the server');
+
+    const { subject, intro, warning } = CODE_TEXT[purpose];
+    try {
+      await this.transporter.sendMail({
+        from: this.config.get<string>('MAIL_FROM') ?? `"Portfolio" <${this.config.get<string>('SMTP_USER')}>`,
+        to,
+        subject,
+        text: `${intro} ${code}\n\nIt works once, for ${minutes} minutes. ${warning}`,
+        html: `
+          <div style="font-family:system-ui,sans-serif;max-width:560px">
+            <p style="margin:0 0 12px">${intro}</p>
+            <p style="margin:0 0 16px;font-size:32px;font-weight:700;letter-spacing:8px">${code}</p>
+            <p style="color:#666;font-size:13px">It works once, for ${minutes} minutes. ${warning}</p>
+          </div>`,
+      });
+    } catch (err) {
+      this.logger.error(`Failed to send ${purpose} code: ${(err as Error).message}`);
+      throw new BadGatewayException("The code couldn't be sent. Check the email settings and try again.");
+    }
+    return to.replace(/^(.{1,2})[^@]*/, '$1•••');
   }
 }

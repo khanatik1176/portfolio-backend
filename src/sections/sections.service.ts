@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { RevalidateService } from '../revalidate/revalidate.service.js';
+import { StorageService } from '../storage/storage.service.js';
 import { CreateSectionDto, UpdateSectionDto } from './dto/section.dto.js';
 import {
   CreateSectionItemDto,
@@ -13,6 +14,7 @@ export class SectionsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly revalidate: RevalidateService,
+    private readonly storage: StorageService,
   ) {}
 
   /** Visible sections with visible items, for the public site. */
@@ -87,17 +89,32 @@ export class SectionsService {
     );
   }
 
-  updateItem(id: string, dto: UpdateSectionItemDto) {
-    return this.mutate(
+  async updateItem(id: string, dto: UpdateSectionItemDto) {
+    const before = await this.prisma.sectionItem.findUniqueOrThrow({
+      where: { id },
+      select: { imageUrl: true },
+    });
+    const item = await this.mutate(
       this.prisma.sectionItem.update({
         where: { id },
         data: { ...dto, data: dto.data as Prisma.InputJsonObject },
       }),
     );
+    if (item.imageUrl !== before.imageUrl) await this.discard(before.imageUrl);
+    return item;
   }
 
-  removeItem(id: string) {
-    return this.mutate(this.prisma.sectionItem.delete({ where: { id } }));
+  async removeItem(id: string) {
+    const item = await this.mutate(
+      this.prisma.sectionItem.delete({ where: { id } }),
+    );
+    await this.discard(item.imageUrl);
+    return item;
+  }
+
+  /** Deletes a website picture no card shows any more. Pictures from the media library stay. */
+  private async discard(imageUrl: string | null) {
+    if (imageUrl?.includes('/previews/')) await this.storage.remove(imageUrl);
   }
 
   reorderItems(ids: string[]) {
