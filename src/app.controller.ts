@@ -11,6 +11,12 @@ export class AppController {
     private readonly sections: SectionsService,
   ) {}
 
+  /** For uptime monitors: answers without touching the database, so it can sleep. */
+  @Get('ping')
+  ping() {
+    return { status: 'ok' };
+  }
+
   @Get('health')
   async health() {
     await this.prisma.$queryRaw`SELECT 1`;

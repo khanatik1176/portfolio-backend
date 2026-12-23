@@ -28,34 +28,94 @@ const CODE_TEXT: Record<CodePurpose, { subject: string; intro: string; warning: 
   },
 };
 
+interface Address {
+  name?: string;
+  address: string;
+}
+
+interface OutgoingMail {
+  fromName: string;
+  to: string | Address;
+  replyTo?: string | Address;
+  subject: string;
+  text: string;
+  html: string;
+}
+
 /**
- * Emails new contact messages to the site owner over SMTP.
- * Disabled (with a warning) when SMTP_* env vars are missing.
+ * Sends the site's emails: contact messages to the owner, the owner's replies and login codes.
+ * Through Brevo's web API when BREVO_API_KEY is set (hosts like Render's free plan block mail
+ * ports), otherwise over SMTP. Disabled, with a warning, when neither is set up.
  */
 @Injectable()
 export class MailService {
   private readonly logger = new Logger(MailService.name);
-  private readonly transporter: Transporter | null;
+  private readonly transporter: Transporter | null = null;
+  private readonly brevoKey: string | undefined;
+  /** The address emails are sent from: the Brevo sender, or the SMTP account. */
+  private readonly sender: string | undefined;
 
   constructor(
     private readonly config: ConfigService,
     private readonly prisma: PrismaService,
   ) {
+    this.brevoKey = config.get<string>('BREVO_API_KEY') || undefined;
+    if (this.brevoKey) {
+      this.sender = config.get<string>('BREVO_SENDER') || undefined;
+      if (!this.sender) {
+        this.logger.warn('BREVO_SENDER is not set: emails are switched off');
+        this.brevoKey = undefined;
+      }
+      return;
+    }
     const host = config.get<string>('SMTP_HOST');
     const user = config.get<string>('SMTP_USER');
     const pass = config.get<string>('SMTP_PASS');
     if (!host || !user || !pass) {
-      this.logger.warn('SMTP not configured: contact messages will be saved but not emailed');
-      this.transporter = null;
+      this.logger.warn('Email not configured: contact messages will be saved but not emailed');
       return;
     }
     const port = Number(config.get('SMTP_PORT', 465));
+    this.sender = user;
     this.transporter = nodemailer.createTransport({ host, port, secure: port === 465, auth: { user, pass } });
+  }
+
+  private get ready() {
+    return !!(this.brevoKey || this.transporter);
+  }
+
+  private async deliver(mail: OutgoingMail) {
+    const from = { name: mail.fromName, address: this.sender! };
+    if (this.transporter) {
+      await this.transporter.sendMail({ ...mail, from });
+      return;
+    }
+    const brevo = (a: string | Address) => {
+      const { name, address } = typeof a === 'string' ? { name: undefined, address: a } : a;
+      return name ? { name, email: address } : { email: address };
+    };
+    const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: { 'api-key': this.brevoKey!, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        sender: brevo(from),
+        to: [brevo(mail.to)],
+        replyTo: mail.replyTo ? brevo(mail.replyTo) : undefined,
+        subject: mail.subject,
+        textContent: mail.text,
+        htmlContent: mail.html,
+      }),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { message?: string };
+      throw new Error(`Brevo responded ${res.status}: ${body.message ?? res.statusText}`);
+    }
   }
 
   /** Sends the message to MAIL_TO (or the site's public email). Returns whether it was sent. */
   async notifyOwner(msg: CreateMessageDto): Promise<boolean> {
-    if (!this.transporter) return false;
+    if (!this.ready) return false;
 
     const settings = await this.prisma.siteSettings.findUnique({ where: { id: 1 } });
     const to = this.config.get<string>('MAIL_TO') ?? settings?.email;
@@ -66,10 +126,10 @@ export class MailService {
 
     const subject = msg.subject?.trim() || 'New message from your portfolio';
     try {
-      await this.transporter.sendMail({
-        from: this.config.get<string>('MAIL_FROM') ?? `"Portfolio" <${this.config.get<string>('SMTP_USER')}>`,
+      await this.deliver({
+        fromName: 'Portfolio',
         to,
-        replyTo: `"${msg.name.replace(/"/g, '')}" <${msg.email}>`,
+        replyTo: { name: msg.name, address: msg.email },
         subject: `[Portfolio] ${subject}`,
         text: `From: ${msg.name} <${msg.email}>\nSubject: ${subject}\n\n${msg.message}`,
         html: `
@@ -90,18 +150,17 @@ export class MailService {
 
   /** Emails the owner's answer to whoever sent `msg`, quoting the original. Throws when it can't be sent. */
   async replyToSender(msg: ContactMessage, body: string): Promise<void> {
-    if (!this.transporter) throw new ServiceUnavailableException('Email is not set up on the server');
+    if (!this.ready) throw new ServiceUnavailableException('Email is not set up on the server');
 
     const settings = await this.prisma.siteSettings.findUnique({ where: { id: 1 } });
-    const user = this.config.get<string>('SMTP_USER');
     const sentOn = msg.createdAt.toLocaleDateString('en-US', { dateStyle: 'medium' });
     const quoted = msg.message.replace(/^/gm, '> ');
     try {
-      await this.transporter.sendMail({
-        from: this.config.get<string>('MAIL_FROM') ?? { name: settings?.ownerName || 'Portfolio', address: user! },
+      await this.deliver({
+        fromName: settings?.ownerName || 'Portfolio',
         to: { name: msg.name, address: msg.email },
-        // Their answer should land in the owner's inbox, even if SMTP uses another account.
-        replyTo: this.config.get<string>('MAIL_TO') || settings?.email || user,
+        // Their answer should land in the owner's inbox, not the sending account's.
+        replyTo: this.config.get<string>('MAIL_TO') || settings?.email || this.sender!,
         subject: `Re: ${msg.subject?.trim() || 'Your message'}`,
         text: `${body}\n\nOn ${sentOn}, ${msg.name} wrote:\n${quoted}`,
         html: `
@@ -124,12 +183,12 @@ export class MailService {
    * Returns the address, partly hidden. Throws when it can't be sent.
    */
   async sendCode(to: string, code: string, minutes: number, purpose: CodePurpose): Promise<string> {
-    if (!this.transporter) throw new ServiceUnavailableException('Email is not set up on the server');
+    if (!this.ready) throw new ServiceUnavailableException('Email is not set up on the server');
 
     const { subject, intro, warning } = CODE_TEXT[purpose];
     try {
-      await this.transporter.sendMail({
-        from: this.config.get<string>('MAIL_FROM') ?? `"Portfolio" <${this.config.get<string>('SMTP_USER')}>`,
+      await this.deliver({
+        fromName: 'Portfolio',
         to,
         subject,
         text: `${intro} ${code}\n\nIt works once, for ${minutes} minutes. ${warning}`,
