@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { defineConfig, env } from 'prisma/config';
+import { defineConfig } from 'prisma/config';
 
 export default defineConfig({
   schema: 'prisma/schema.prisma',
@@ -9,6 +9,7 @@ export default defineConfig({
   },
   datasource: {
     // Prisma CLI (migrate, studio) needs a direct connection; the app uses the pooled DATABASE_URL.
-    url: env('DATABASE_URL_UNPOOLED'),
+    // Read loosely so `prisma generate` also works in builds without database settings.
+    url: process.env.DATABASE_URL_UNPOOLED,
   },
 });
